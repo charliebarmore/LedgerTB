@@ -16,6 +16,13 @@ name: Windows SmartScreen capture
 # and the hash gate still refuses a different exe. This workflow never
 # builds an installer.
 #
+# 2026-12-13: GitHub has expired that run's installer artifact. When the
+# pinned run has no unexpired artifact, the job now skips the capture and
+# says so in a notice and the job summary, instead of failing every pull
+# request. An API error still fails, a dispatched run without its artifact
+# still fails, and the hash gate is unchanged. Re-qualify a new installer
+# and pin its run and hash to bring the capture back.
+#
 # The runner is GitHub-hosted windows-latest. Writing the zone stream here
 # is not a browser download, and the log must not be read as one.
 
@@ -53,6 +60,7 @@ jobs:
       EVIDENCE_DIR: ${{ github.workspace }}\smartscreen\evidence
       EXPECTED_SHA256: 4374221b0e3bf80d21e3d89b50f4a2e0dec488400b37213336673887334f2bf0  # pragma: allowlist secret
       QUALIFIED_RUN_ID: "35531662865"
+      INSTALLER_ARTIFACT: LedgerTB-windows-installer
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -80,7 +88,33 @@ jobs:
             $runId = $wanted
           }
           $source = gh api "repos/$env:REPO/actions/runs/$runId" --jq '"run \(.id) \(.html_url) head \(.head_sha)"'
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "could not read run $runId"
+            exit 1
+          }
           Write-Host "installer artifact from $source"
+          # 2026-12-13: skip, not fail, when the pinned run's artifact has
+          # expired. Only an answer from the API counts; an error fails.
+          $live = gh api "repos/$env:REPO/actions/runs/$runId/artifacts?name=$env:INSTALLER_ARTIFACT&per_page=100" `
+              --jq '[.artifacts[] | select(.expired | not)] | length'
+          if ($LASTEXITCODE -ne 0 -or "$live" -notmatch '^\d+$') {
+            Write-Error "could not list the artifacts of run $runId"
+            exit 1
+          }
+          if ([int]$live -eq 0) {
+            if ($runId -ne $env:QUALIFIED_RUN_ID) {
+              Write-Error "run $runId has no unexpired $env:INSTALLER_ARTIFACT artifact"
+              exit 1
+            }
+            $today = Get-Date -AsUTC -Format "yyyy-MM-dd"
+            $note = "Skipped $($today): the qualified installer artifact from run $runId has expired. Re-qualify a new installer to bring this check back."
+            Write-Host "::notice title=SmartScreen capture skipped::$note"
+            "## SmartScreen capture skipped`n`n$note" |
+                Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+            "available=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            exit 0
+          }
+          "available=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "run_id=$runId" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           New-Item -ItemType Directory -Force -Path $env:EVIDENCE_DIR | Out-Null
           @(
@@ -90,14 +124,16 @@ jobs:
           ) | Out-File -FilePath (Join-Path $env:EVIDENCE_DIR "source.txt") -Encoding utf8
 
       - name: Download the installer artifact
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        if: steps.src.outputs.available == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: LedgerTB-windows-installer
+          name: ${{ env.INSTALLER_ARTIFACT }}
           path: smartscreen/download
           run-id: ${{ steps.src.outputs.run_id }}
           github-token: ${{ github.token }}
 
       - name: Require the qualified hash, then ShellExecute
+        if: steps.src.outputs.available == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         shell: pwsh
@@ -123,7 +159,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Show the capture report
-        if: always()
+        if: always() && steps.src.outputs.available != 'false'
         shell: pwsh
         run: |
           $report = Join-Path $env:EVIDENCE_DIR "dialog-report.txt"
@@ -134,8 +170,8 @@ jobs:
           }
 
       - name: Upload the screenshot and dialog text
-        if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always() && steps.src.outputs.available != 'false'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-smartscreen-evidence
           path: smartscreen/evidence/
